@@ -117,7 +117,7 @@ def _get_te_moe_weight_layout_kwargs(moe_fn) -> dict[str, bool]:
 
 
 def _te_moe_supports_situglu(moe_fn) -> bool:
-  """Return whether installed TE's moe() includes SiTU-GLU support (TE PR #3873+)."""
+  """Return whether installed TE's moe() supports activation_type='situglu'."""
   return "activation_params" in inspect.signature(moe_fn).parameters
 
 
@@ -5197,9 +5197,8 @@ class RoutedMoE(nnx.Module):
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
     if self.is_situ_glu and not (supports_router_info and _te_moe_supports_situglu(te_moe.moe)):
       raise ValueError(
-          "activation_type='situglu' requires TransformerEngine with SiTU-GLU MoE support "
-          "(NVIDIA/TransformerEngine#3873, commit a6393d06 or newer; "
-          "fused MXFP8 additionally requires SM100/SM103 and cuDNN Frontend >= 1.33.0)."
+          "activation_type='situglu' requires TransformerEngine with SiTU-GLU MoE support. "
+          "Please upgrade TransformerEngine."
       )
     if not supports_router_info:
       if self.is_hash_routing:
