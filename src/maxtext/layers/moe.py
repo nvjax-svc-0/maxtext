@@ -5197,7 +5197,7 @@ class RoutedMoE(nnx.Module):
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
     if self.is_situ_glu and not (supports_router_info and _te_moe_supports_situglu(te_moe.moe)):
       raise ValueError(
-          "activation_type='situglu' requires TransformerEngine with SiTU-GLU MoE support. "
+          "activation_type='situglu' requires TransformerEngine >= 3.0.0 with SiTU-GLU MoE support. "
           "Please upgrade TransformerEngine."
       )
     if not supports_router_info:
