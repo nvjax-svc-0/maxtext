@@ -5153,10 +5153,17 @@ def _check_kimi_k3_unscanned(scan_layers):
     raise NotImplementedError("kimi-k3 checkpoint conversion only supports scan_layers=False")
 
 
+def _kimi_k3_prefuse_moe_weights(maxtext_config) -> bool:
+  if isinstance(maxtext_config, dict):
+    return bool(maxtext_config.get("prefuse_moe_weights", False))
+  return bool(getattr(maxtext_config, "prefuse_moe_weights", False))
+
+
 def KIMI_K3_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False):
   """Generates parameter mapping from MaxText to Hugging Face for Kimi-K3 (unscanned layers only)."""
   _check_kimi_k3_unscanned(scan_layers)
   config = _kimi_k3_text_config(config)
+  prefuse_moe_weights = _kimi_k3_prefuse_moe_weights(maxtext_config)
   full_attn_layers = _resolve_kimi_k3_full_attn_layers(config)
   num_main_layers = int(_kimi_k3_require(config, "num_hidden_layers"))
   first_num_dense_layers = int(_kimi_k3_require(config, "first_k_dense_replace"))
@@ -5279,12 +5286,24 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=Fals
       )
       # Routed experts: dense `.weight` kernels.
       expert_suffixes = (("", ".weight"),)
-      for mt_name, hf_name in (("wi_0", "w1"), ("wi_1", "w3"), ("wo", "w2")):
-        for mt_suffix, hf_suffix in expert_suffixes:
-          mapping[f"{prefix}-mlp-routed_experts-{mt_name}{mt_suffix}"] = [
-              f"language_model.model.layers.{i}.block_sparse_moe.experts.{e}.{hf_name}{hf_suffix}"
-              for e in range(num_experts)
-          ]
+      if prefuse_moe_weights:
+        mapping[f"{prefix}-mlp-routed_experts-wi"] = [
+            (
+                f"language_model.model.layers.{i}.block_sparse_moe.experts.{e}.w1.weight",
+                f"language_model.model.layers.{i}.block_sparse_moe.experts.{e}.w3.weight",
+            )
+            for e in range(num_experts)
+        ]
+        mapping[f"{prefix}-mlp-routed_experts-wo"] = [
+            f"language_model.model.layers.{i}.block_sparse_moe.experts.{e}.w2.weight" for e in range(num_experts)
+        ]
+      else:
+        for mt_name, hf_name in (("wi_0", "w1"), ("wi_1", "w3"), ("wo", "w2")):
+          for mt_suffix, hf_suffix in expert_suffixes:
+            mapping[f"{prefix}-mlp-routed_experts-{mt_name}{mt_suffix}"] = [
+                f"language_model.model.layers.{i}.block_sparse_moe.experts.{e}.{hf_name}{hf_suffix}"
+                for e in range(num_experts)
+            ]
 
   return mapping
 
@@ -5627,6 +5646,7 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
   """Transformation hooks for Kimi-K3 parameters (unscanned layers only)."""
   _check_kimi_k3_unscanned(scan_layers)
   config = _kimi_k3_text_config(config)
+  prefuse_moe_weights = _kimi_k3_prefuse_moe_weights(maxtext_config)
 
   # The MLA head dims below are only needed when a hook is called without a target shape
   # (`to_maxtext` always passes one), so they are looked up lazily and raise if absent
@@ -5648,6 +5668,17 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
         return input_tensor.reshape((input_tensor.shape[0] if len(input_tensor.shape) <= 2 else -1, -1)).T
       return input_tensor.T.reshape(target_shape)
     return input_tensor.T
+
+  def fuse_or_split_wi(input_tensor, target_shape=None):
+    if saving_to_hf:
+      half = input_tensor.shape[-1] // 2
+      return (input_tensor[..., :half].T, input_tensor[..., half:].T)
+    w1, w3 = input_tensor
+    concat = jnp.concatenate if isinstance(w1, jax.Array) else np.concatenate
+    fused = concat((w1.T, w3.T), axis=-1)
+    if target_shape is not None and fused.shape != tuple(target_shape):
+      fused = fused.reshape(target_shape)
+    return fused
 
   def reshape_transpose_wq_b(input_tensor, target_shape=None):
     if saving_to_hf:
@@ -5765,10 +5796,14 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
       hooks[f"{prefix}-mlp-shared_expert-wi_0-kernel"] = transpose
       hooks[f"{prefix}-mlp-shared_expert-wi_1-kernel"] = transpose
       hooks[f"{prefix}-mlp-shared_expert-wo-kernel"] = transpose
-      for mt_name in ("wi_0", "wi_1", "wo"):
-        # HF [out, in] (dense) -> MaxText [in.., out].
-        for mt_suffix in ("",):
-          hooks[f"{prefix}-mlp-routed_experts-{mt_name}{mt_suffix}"] = transpose
+      if prefuse_moe_weights:
+        hooks[f"{prefix}-mlp-routed_experts-wi"] = fuse_or_split_wi
+        hooks[f"{prefix}-mlp-routed_experts-wo"] = transpose
+      else:
+        for mt_name in ("wi_0", "wi_1", "wo"):
+          # HF [out, in] (dense) -> MaxText [in.., out].
+          for mt_suffix in ("",):
+            hooks[f"{prefix}-mlp-routed_experts-{mt_name}{mt_suffix}"] = transpose
 
   return hooks
 

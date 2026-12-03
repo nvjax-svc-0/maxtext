@@ -116,6 +116,11 @@ def _get_te_moe_weight_layout_kwargs(moe_fn) -> dict[str, bool]:
   return {}
 
 
+def _te_moe_supports_situglu(moe_fn) -> bool:
+  """Return whether installed TE's moe() supports activation_type='situglu'."""
+  return "activation_params" in inspect.signature(moe_fn).parameters
+
+
 @struct.dataclass
 class RouteMetadata:
   """EP communication state needed to undo the forward all-to-all after expert computation."""
@@ -1142,7 +1147,7 @@ class RoutedMoE(nnx.Module):
     self.up_activation_fn = linears._convert_to_activation_function(self.up_activation_name)
     self.is_situ_glu = (self.config.mlp_activations[0], self.up_activation_name) == ("situ_gate", "situ_linear")
     if self.up_activation_name != "linear" and (
-        self.config.te_moe_block or self.config.attention in ("vllm_rpa", "vllm_batched_rpa")
+        (self.config.te_moe_block and not self.is_situ_glu) or self.config.attention in ("vllm_rpa", "vllm_batched_rpa")
     ):
       raise ValueError(
           f"mlp_activations[1]={self.up_activation_name!r} is not supported by the fused MoE kernels"
@@ -5148,8 +5153,17 @@ class RoutedMoE(nnx.Module):
           "Please upgrade to the latest version of TransformerEngine."
       ) from exc
 
-    if self.quant is None or not hasattr(self.quant, "get_moe_block_quantizer_sets"):
-      raise ValueError("te_moe_block=True requires TransformerEngine quantization or te_gmm_quantization=te_no_quant.")
+    if not self.config.te_gmm_quantization:
+      raise ValueError("te_moe_block=True requires te_gmm_quantization (te_no_quant or te_mxfp8).")
+
+    if self.quant is None:
+      get_quantizer_sets = quantizations.TransformerEngineQuantization.get_moe_block_quantizer_sets
+    elif hasattr(self.quant, "get_moe_block_quantizer_sets"):
+      get_quantizer_sets = self.quant.get_moe_block_quantizer_sets
+    else:
+      raise ValueError(
+          "te_moe_block=True requires TransformerEngine quantization or quantization='' with te_gmm_quantization."
+      )
     if self.is_hash_routing and (routing_indices is None or routing_weights is None):
       raise ValueError("TE MoE hash routing requires precomputed routing indices and weights.")
 
@@ -5165,7 +5179,7 @@ class RoutedMoE(nnx.Module):
     if self.num_experts % ep_size != 0:
       raise ValueError(f"num_experts={self.num_experts} must be divisible by EP size={ep_size}.")
 
-    fc1_quantizer_set, fc2_quantizer_set = self.quant.get_moe_block_quantizer_sets(
+    fc1_quantizer_set, fc2_quantizer_set = get_quantizer_sets(
         self.config.te_gmm_quantization,
         # Dispatch buffers have one group per (fsdp, ep, local_expert),
         # while model weights retain their global expert-group descriptor.
@@ -5177,9 +5191,15 @@ class RoutedMoE(nnx.Module):
     checkpoint_kwargs = _get_te_moe_checkpoint_kwargs(te_moe.moe)
     cudnn_gmm_fusion_kwargs = _get_te_moe_cudnn_gmm_fusion_kwargs(self.config.te_moe_disable_cudnn_gmm_fusion)
     weight_layout_kwargs = _get_te_moe_weight_layout_kwargs(te_moe.moe)
+    activation_type = "situglu" if self.is_situ_glu else self.config.mlp_activations[0]
 
     # Older TE versions take the router arguments directly and do not return expert counts.
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
+    if self.is_situ_glu and not (supports_router_info and _te_moe_supports_situglu(te_moe.moe)):
+      raise ValueError(
+          "activation_type='situglu' requires TransformerEngine >= 3.0.0 with SiTU-GLU MoE support. "
+          "Please upgrade TransformerEngine."
+      )
     if not supports_router_info:
       if self.is_hash_routing:
         raise ImportError(
@@ -5237,7 +5257,7 @@ class RoutedMoE(nnx.Module):
         wi_1_bias=w1_bias,
         wo_bias=wo_bias,
         num_experts=self.num_experts,
-        activation_type=self.config.mlp_activations[0],
+        activation_type=activation_type,
         apply_topk_weights_early=True,
         quantizer_sets=(fc1_quantizer_set, fc2_quantizer_set),
         mesh_resource=MeshResource(dp_resource="data", fsdp_resource="fsdp", ep_resource=self._expert_parallelism_name),

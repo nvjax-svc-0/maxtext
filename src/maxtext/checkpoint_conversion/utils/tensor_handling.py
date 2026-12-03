@@ -205,7 +205,11 @@ def _build_single_axis_stacked_tensor(
 
   tensors_to_stack = []
   for hf_key_single in hf_source_keys:
-    hf_tensor_numpy = tensor_getter_fn(hf_key_single)
+    hf_tensor_numpy = (
+        tuple(tensor_getter_fn(k) for k in hf_key_single)
+        if isinstance(hf_key_single, tuple)
+        else tensor_getter_fn(hf_key_single)
+    )
     processed_hf_tensor = apply_hook_fns(hf_tensor_numpy, mt_slice_shape, hook_fns)
 
     if target_sharding is not None:
