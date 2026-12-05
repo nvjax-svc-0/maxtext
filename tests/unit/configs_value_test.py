@@ -65,6 +65,34 @@ class ConfigTest(absltest.TestCase):
     self.assertEqual(config.decoder_block, types.DecoderBlockType.LLAMA2)  # from llama2-7b.yml
     self.assertEqual(config.steps, 150001)  # From base.yml, not overridden
 
+  def test_kda_backend_config(self):
+    def initialize(*overrides):
+      return pyconfig.initialize(
+          ["", _BASE_CONFIG_PATH, *overrides],
+          model_name="kimi-k3",
+          override_model_config=True,
+          run_name="kda_backend_test",
+          enable_checkpointing=False,
+          skip_jax_distributed_system=True,
+          log_config=False,
+      )
+
+    native = initialize()
+    self.assertEqual((native.kda_backend, native.kda_compute_dtype), ("jax", "float32"))
+    cudnn = initialize("kda_backend=cudnn", "kda_compute_dtype=bfloat16")
+    self.assertEqual((cudnn.kda_backend, cudnn.kda_compute_dtype), ("cudnn", "bfloat16"))
+    self.assertFalse(cudnn.packing)
+
+    invalid_cases = (
+        (("kda_backend=invalid",), "kda_backend"),
+        (("kda_backend=cudnn", "kda_compute_dtype=float32"), "kda_backend=cudnn requires kda_compute_dtype=bfloat16"),
+        (("kda_backend=cudnn", "kda_compute_dtype=bfloat16", "packing=true"), "kda_backend=cudnn requires packing=False"),
+        (("packing=true",), "decoder_block=kimi_linear.*packing=False"),
+    )
+    for overrides, message in invalid_cases:
+      with self.subTest(overrides=overrides), self.assertRaisesRegex(pydantic.ValidationError, message):
+        initialize(*overrides)
+
   def test_derived_values(self):
     """Tests that derived values are calculated correctly."""
     argv = [

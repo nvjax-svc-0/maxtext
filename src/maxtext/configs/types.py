@@ -1924,13 +1924,19 @@ class KimiK3(BaseModel):
           "`lb * sigmoid(exp(A_log) * (g + dt_bias))` (as in fla); None selects the softplus gate."
       ),
   )
-  kda_chunk_size: int = Field(64, gt=0, description="Chunk size of the KDA chunked (WY) prefill/train core.")
+  kda_backend: Literal["jax", "cudnn"] = Field(
+      "jax",
+      description=(
+          "Kimi-K3 train/prefill KDA backend. cuDNN requires BF16 inputs and a compatible JAX cuDNN Frontend "
+          "installation on Blackwell GPUs. Single-token autoregressive decode uses native JAX."
+      ),
+  )
+  kda_chunk_size: int = Field(64, gt=0, description="Chunk size of the native JAX KDA prefill/train core.")
   kda_compute_dtype: Literal["float32", "bfloat16"] = Field(
       "float32",
       description=(
-          "Precision of the KDA q/k/v inputs to the core (and of the q/k L2-norm). The decay gate, its "
-          "cumsum, the chunked WY solve and the recurrent state are always float32, as in fla. The output "
-          "is cast back to `dtype`."
+          "Precision of the KDA q/k/v inputs to the core. Q/K L2 normalization is computed in float32 "
+          "before casting to this dtype. cuDNN requires bfloat16. The output is cast back to `dtype`."
       ),
   )
 
@@ -5024,6 +5030,16 @@ class MaxTextConfig(
       raise ValueError(
           "save_fsdp_gathered_weights keeps gathered kernels in HBM, which defeats parameter_memory_host_offload."
       )
+    return self
+
+  @model_validator(mode="after")
+  def validate_cudnn_kda(self) -> "MaxTextConfig":
+    """Checks the cuDNN KDA options before model construction."""
+    if self.kda_backend == "cudnn":
+      if self.kda_compute_dtype != "bfloat16":
+        raise ValueError("kda_backend=cudnn requires kda_compute_dtype=bfloat16.")
+      if self.packing:
+        raise ValueError("kda_backend=cudnn requires packing=False.")
     return self
 
   @model_validator(mode="after")

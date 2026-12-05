@@ -48,6 +48,8 @@ from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import model_creation_utils
 from maxtext.common.gcloud_stub import jetstream, is_decoupled
 from maxtext.common.common_types import MODEL_MODE_PREFILL, DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_AUTOREGRESSIVE
+from maxtext.common.common_types import DecoderBlockType
+from maxtext.models import kimi_k3
 
 config_lib, engine_api, token_utils, tokenizer_api, _token_params_ns = jetstream()
 TokenizerParameters = getattr(_token_params_ns, "TokenizerParameters", object)  # type: ignore[assignment]
@@ -102,6 +104,16 @@ class MaxEngineConfig:
 
   def get_keys(self):
     return self.keys
+
+
+def _has_kda_layers(config) -> bool:
+  """Whether the model has Kimi Delta Attention layers (Kimi-K3 layers outside `full_attn_layers`)."""
+  if config.decoder_block != DecoderBlockType.KIMI_LINEAR:
+    return False
+  layers = kimi_k3.build_kimi_layer_spec(
+      config.num_decoder_layers, config.full_attn_layers, config.first_num_dense_layers
+  )
+  return any(is_linear_attn for is_linear_attn, _ in layers)
 
 
 _BaseEngine = engine_api.Engine if (not is_decoupled() and hasattr(engine_api, "Engine")) else object
@@ -1046,6 +1058,14 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
     Returns:
       kv_cache: For the resulting text.
     """
+    if _has_kda_layers(self.config):
+      # KDA layers run without segment ids: each packed prompt would start from the recurrent and
+      # short-convolution state of the prompt before it, silently changing every result after the first.
+      raise NotImplementedError(
+          "prefill_concat cannot pack prompts for decoder_block=kimi_linear: KDA layers ignore segment ids, so "
+          "each prompt would inherit the previous prompt's recurrent state. Prefill one prompt at a time "
+          "(for example, OfflineEngine with enable_batch_prefill=False)."
+      )
     if existing_prefix:
       raise ValueError("We don't know what to do with existing_prefix")
 

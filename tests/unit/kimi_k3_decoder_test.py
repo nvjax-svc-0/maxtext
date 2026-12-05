@@ -40,8 +40,15 @@ import yaml
 from flax import nnx
 
 from maxtext.checkpoint_conversion.utils import param_mapping
-from maxtext.common.common_types import AttentionType, DecoderBlockType, MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
+from maxtext.common.common_types import (
+    AttentionType,
+    DecoderBlockType,
+    MODEL_MODE_AUTOREGRESSIVE,
+    MODEL_MODE_PREFILL,
+    MODEL_MODE_TRAIN,
+)
 from maxtext.configs import pyconfig
+from maxtext.inference.maxengine import maxengine
 from maxtext.layers import attention_mla, nnx_decoders
 from maxtext.models import kimi_k3
 from maxtext.utils import model_creation_utils
@@ -264,6 +271,33 @@ class KimiK3DecoderGuardTest(unittest.TestCase):
           config=cfg, model_mode=MODEL_MODE_TRAIN, mesh=None, rngs=nnx.Rngs(0)
       )
 
+  def test_packed_prefill_is_rejected(self):
+    """KDA ignores segment ids, so MaxEngine must not pack several prompts into one prefill."""
+    engine = maxengine.MaxEngine(_toy_config(), jax.devices())
+    prompt_len = _SEQ_LEN // 4  # two prompts fill max_prefill_predict_length
+    with self.assertRaisesRegex(NotImplementedError, "segment ids"):
+      engine.prefill_concat(
+          params=None,
+          padded_tokens=jnp.arange(1, 2 * prompt_len + 1, dtype=jnp.int32),
+          decoder_positions=jnp.tile(jnp.arange(prompt_len), 2),
+          decoder_segment_ids=jnp.repeat(jnp.array([1, 2]), prompt_len),
+          start_pos=jnp.array([0, prompt_len]),
+          true_lengths=jnp.array([prompt_len, prompt_len]),
+          num_prompts=2,
+      )
+
+  def test_packed_prefill_guard_requires_kda_layers(self):
+    has_kda_layers = maxengine._has_kda_layers  # pylint: disable=protected-access
+
+    def config(decoder_block, full_attn_layers):
+      return types.SimpleNamespace(
+          decoder_block=decoder_block, num_decoder_layers=2, full_attn_layers=full_attn_layers, first_num_dense_layers=1
+      )
+
+    self.assertTrue(has_kda_layers(config(DecoderBlockType.KIMI_LINEAR, [1])))
+    self.assertFalse(has_kda_layers(config(DecoderBlockType.KIMI_LINEAR, [0, 1])))  # MLA only
+    self.assertFalse(has_kda_layers(config(DecoderBlockType.LLAMA2, [])))
+
 
 class KimiK3DecoderTest(unittest.TestCase):
   """Forward/backward smoke tests for the composed Kimi-K3 decoder (one shared toy model)."""
@@ -368,6 +402,21 @@ class KimiK3DecoderTest(unittest.TestCase):
           jnp.zeros((1, 1), jnp.int32),
           deterministic=True,
           model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      )
+
+  def test_chunked_prefill_is_rejected_for_kda(self):
+    """KDA state is not carried over from a previous prefill chunk yet, so chunked prefill must raise."""
+    layer = self.model.decoder.layers_1
+    self.assertTrue(layer.is_linear_attn)
+    chunk = _SEQ_LEN // 2
+    with self.assertRaisesRegex(NotImplementedError, "chunked prefill"):
+      layer(
+          jnp.zeros((1, chunk, _EMB_DIM), jnp.float32),
+          jnp.ones((1, chunk), jnp.int32),
+          jnp.arange(chunk, 2 * chunk)[None, :],
+          deterministic=True,
+          model_mode=MODEL_MODE_PREFILL,
+          previous_chunk=jnp.ones((1, chunk), jnp.int32),
       )
 
   def test_param_tree_matches_param_mapping_contract(self):

@@ -91,6 +91,7 @@ hidden:
 maxdepth: 1
 ---
 guides/optimization.md
+guides/cudnn_kda.md
 guides/data_input_pipeline.md
 guides/checkpointing_solutions.md
 guides/monitoring_and_debugging.md
