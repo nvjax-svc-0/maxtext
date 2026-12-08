@@ -111,54 +111,6 @@ class ConvertPytorchModuleTest(unittest.TestCase):
     np.testing.assert_array_equal(out[prefix][2], sd["block_sparse_moe.experts.2.w1.weight"].T)
     np.testing.assert_array_equal(out[_KDA + "A_log"], [1.0, 2.0])
 
-  def test_prefuse_moe_weights_fuses_and_splits_routed_experts(self):
-    from types import SimpleNamespace  # pylint: disable=import-outside-toplevel
-    from maxtext.checkpoint_conversion.utils import param_mapping  # pylint: disable=import-outside-toplevel
-    from maxtext.checkpoint_conversion.utils import utils as ckpt_utils  # pylint: disable=import-outside-toplevel
-
-    rng = np.random.default_rng(2)
-    sd = {}
-    for e in range(3):
-      sd[f"block_sparse_moe.experts.{e}.w1.weight"] = rng.standard_normal((6, 4)).astype(np.float32)
-      sd[f"block_sparse_moe.experts.{e}.w3.weight"] = rng.standard_normal((6, 4)).astype(np.float32)
-      sd[f"block_sparse_moe.experts.{e}.w2.weight"] = rng.standard_normal((4, 6)).astype(np.float32)
-
-    mt_cfg = SimpleNamespace(prefuse_moe_weights=True, scan_layers=False, weight_dtype="float32")
-    wi_key = "params-decoder-layers_1-mlp-routed_experts-wi"
-    wo_key = "params-decoder-layers_1-mlp-routed_experts-wo"
-    out = conv.convert_pytorch_module_to_maxtext_params(
-        sd, _TINY_HF_CONFIG, maxtext_config=mt_cfg, prefix_filter="params-decoder-layers_1-mlp-routed_experts-"
-    )
-    self.assertEqual(set(out), {wi_key, wo_key})
-    self.assertEqual(out[wi_key].shape, (3, 4, 12))
-    for e in range(3):
-      expected_wi = np.concatenate(
-          (sd[f"block_sparse_moe.experts.{e}.w1.weight"].T, sd[f"block_sparse_moe.experts.{e}.w3.weight"].T),
-          axis=-1,
-      )
-      np.testing.assert_array_equal(out[wi_key][e], expected_wi)
-      np.testing.assert_array_equal(out[wo_key][e], sd[f"block_sparse_moe.experts.{e}.w2.weight"].T)
-
-    # Round-trip MaxText -> HF using production param_map / hooks / process_maxtext_param.
-    param_map = param_mapping.PARAM_MAPPING["kimi-k3"](_TINY_HF_CONFIG, mt_cfg, scan_layers=False)
-    hook_map = param_mapping.HOOK_FNS["kimi-k3"](_TINY_HF_CONFIG, mt_cfg, scan_layers=False, saving_to_hf=True)
-    hf_shapes = {}
-    for e in range(3):
-      hf_shapes[f"language_model.model.layers.1.block_sparse_moe.experts.{e}.w1.weight"] = [6, 4]
-      hf_shapes[f"language_model.model.layers.1.block_sparse_moe.experts.{e}.w3.weight"] = [6, 4]
-    exported = dict(
-        ckpt_utils.process_maxtext_param(wi_key, jnp.asarray(out[wi_key]), param_map, hook_map, hf_shapes, mt_cfg)
-    )
-    for e in range(3):
-      np.testing.assert_array_equal(
-          exported[f"language_model.model.layers.1.block_sparse_moe.experts.{e}.w1.weight"],
-          sd[f"block_sparse_moe.experts.{e}.w1.weight"],
-      )
-      np.testing.assert_array_equal(
-          exported[f"language_model.model.layers.1.block_sparse_moe.experts.{e}.w3.weight"],
-          sd[f"block_sparse_moe.experts.{e}.w3.weight"],
-      )
-
 
 class _TinyNorm(nnx.Module):
 

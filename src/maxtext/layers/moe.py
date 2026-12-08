@@ -5153,9 +5153,6 @@ class RoutedMoE(nnx.Module):
           "Please upgrade to the latest version of TransformerEngine."
       ) from exc
 
-    if not self.config.te_gmm_quantization:
-      raise ValueError("te_moe_block=True requires te_gmm_quantization (te_no_quant or te_mxfp8).")
-
     if self.quant is None:
       get_quantizer_sets = quantizations.TransformerEngineQuantization.get_moe_block_quantizer_sets
     elif hasattr(self.quant, "get_moe_block_quantizer_sets"):

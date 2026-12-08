@@ -181,12 +181,10 @@ def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shap
   """Applies hooks, converts a JAX slice to NumPy, and appends it to the output list, used in to_huggingface"""
   # --- Case 1: 1-to-N Splitting (hf_path is a tuple) ---
   if isinstance(hf_path, tuple):
-    if hf_path in hf_shape_map:
-      target_hf_shapes = hf_shape_map[hf_path]
-    elif all(p in hf_shape_map for p in hf_path):
-      target_hf_shapes = tuple(hf_shape_map[p] for p in hf_path)
-    else:
+    # Perform safety check on the collective tuple key first
+    if hf_path not in hf_shape_map:
       raise ValueError(f"HF path tuple '{hf_path}' not found in hf_shape_map.")
+    target_hf_shapes = hf_shape_map[hf_path]
 
     # Apply hooks (your hook function returns a tuple of sliced JAX arrays)
     if current_hook_fns:

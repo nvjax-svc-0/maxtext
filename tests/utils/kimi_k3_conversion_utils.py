@@ -102,16 +102,10 @@ def convert_pytorch_module_to_maxtext_params(
   target_shapes = target_shapes or {}
 
   def _convert(mt_key, hf_key):
-    if isinstance(hf_key, tuple):
-      matched = [_find_state_dict_key(k, pt_state_dict) for k in hf_key]
-      if any(m is None for m in matched):
-        return None
-      tensor_np = tuple(_to_numpy(pt_state_dict[m]) for m in matched)
-    else:
-      matching_key = _find_state_dict_key(hf_key, pt_state_dict)
-      if matching_key is None:
-        return None
-      tensor_np = _to_numpy(pt_state_dict[matching_key])
+    matching_key = _find_state_dict_key(hf_key, pt_state_dict)
+    if matching_key is None:
+      return None
+    tensor_np = _to_numpy(pt_state_dict[matching_key])
     if mt_key in hook_map:
       tensor_np = hook_map[mt_key](tensor_np, target_shapes.get(mt_key))
     return tensor_np
