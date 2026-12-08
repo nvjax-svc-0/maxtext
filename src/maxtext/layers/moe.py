@@ -5130,6 +5130,41 @@ class RoutedMoE(nnx.Module):
     wo_kernel = max_utils.unbox_logicallypartioned(wo_kernel)
     return w0_kernel, w1_kernel, wo_kernel
 
+  def _te_fused_router_map(
+      self,
+      routing_inputs: jax.Array,
+      gate_kernel: jax.Array,
+      expert_bias: jax.Array | None,
+  ) -> tuple[jax.Array, jax.Array]:
+    """Compute top-k routing indices and weights on separate router inputs via TE's fused router."""
+    try:
+      from transformer_engine.jax import router as te_router  # pylint: disable=import-outside-toplevel
+    except ImportError as exc:
+      raise ImportError(
+          "te_moe_block=True with separate gate_inputs requires TransformerEngine with "
+          "transformer_engine.jax.router.fused_topk_with_score_function. Please upgrade TransformerEngine."
+      ) from exc
+
+    gate_logits = jnp.einsum("...h,he->...e", routing_inputs, gate_kernel)
+    logits_2d = gate_logits.reshape(-1, self.num_experts).astype(jnp.float32)
+    sparse_probs, routing_map = te_router.fused_topk_with_score_function(
+        logits_2d,
+        topk=self.num_experts_per_tok,
+        use_pre_softmax=False,
+        num_groups=-1 if self.config.n_routing_groups <= 0 else self.config.n_routing_groups,
+        group_topk=-1 if self.config.topk_routing_group <= 0 else self.config.topk_routing_group,
+        scaling_factor=self.config.routed_scaling_factor,
+        score_function=self.config.routed_score_func or "softmax",
+        expert_bias=expert_bias,
+    )
+    # argsort on bool places True last, so the trailing K indices are the selected experts.
+    selected_experts = jnp.argsort(routing_map, axis=-1)[..., -self.num_experts_per_tok :]
+    routing_weights = jnp.take_along_axis(sparse_probs, selected_experts, axis=-1)
+    leading_shape = routing_inputs.shape[:-1]
+    routing_indices = selected_experts.reshape(*leading_shape, self.num_experts_per_tok).astype(jnp.int32)
+    routing_weights = routing_weights.reshape(*leading_shape, self.num_experts_per_tok)
+    return routing_indices, routing_weights
+
   def _te_moe_block(
       self,
       inputs: jax.Array,
@@ -5163,6 +5198,9 @@ class RoutedMoE(nnx.Module):
       )
     if self.is_hash_routing and (routing_indices is None or routing_weights is None):
       raise ValueError("TE MoE hash routing requires precomputed routing indices and weights.")
+    has_precomputed_routing = routing_indices is not None or routing_weights is not None
+    if has_precomputed_routing and (routing_indices is None or routing_weights is None):
+      raise ValueError("TE MoE precomputed routing requires both routing indices and weights.")
 
     expert_bias = jnp.asarray(self.gate.bias[...], jnp.float32) if self.use_gate_bias else None
 
@@ -5192,17 +5230,18 @@ class RoutedMoE(nnx.Module):
 
     # Older TE versions take the router arguments directly and do not return expert counts.
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
+    if has_precomputed_routing and (not supports_router_info or not hasattr(te_moe, "RoutingMapInfo")):
+      reason = "hash routing" if self.is_hash_routing else "separate gate_inputs"
+      raise ImportError(
+          f"te_moe_block=True with {reason} requires TransformerEngine with "
+          "moe.RoutingMapInfo support. Please upgrade TransformerEngine."
+      )
     if self.is_situ_glu and not (supports_router_info and _te_moe_supports_situglu(te_moe.moe)):
       raise ValueError(
           "activation_type='situglu' requires TransformerEngine >= 3.0.0 with SiTU-GLU MoE support. "
           "Please upgrade TransformerEngine."
       )
     if not supports_router_info:
-      if self.is_hash_routing:
-        raise ImportError(
-            "te_moe_block=True with hash routing requires TransformerEngine with "
-            "moe.RoutingMapInfo support. Please upgrade TransformerEngine."
-        )
       if self.should_update_load_balance():
         raise ImportError(
             "te_moe_block=True with routed_bias_update_rate > 0 requires TransformerEngine with "
@@ -5220,13 +5259,13 @@ class RoutedMoE(nnx.Module):
           "aux_loss_coeff": self.config.load_balance_loss_weight,
           "gate_kernel_axes": self.kernel_axes,
       }
-    elif self.is_hash_routing:
+    elif has_precomputed_routing:
       router_kwargs = {
           "router_info": te_moe.RoutingMapInfo(
               routing_indices=routing_indices,
               routing_weights=routing_weights,
           ),
-          "collect_expert_counts": False,
+          "collect_expert_counts": self.should_update_load_balance(),
       }
     else:
       router_kwargs = {
@@ -5319,8 +5358,6 @@ class RoutedMoE(nnx.Module):
     cfg = self.config
     inputs = inputs.astype(cfg.dtype)
 
-    if cfg.te_moe_block and gate_inputs is not None:
-      raise ValueError("te_moe_block=True does not support separate gate_inputs.")
     if gate_inputs is None and self.moe_router_input_dim != self.moe_expert_input_dim:
       raise ValueError(
           f"moe_router_input_dim={self.moe_router_input_dim} differs from the expert input dim"
@@ -5343,7 +5380,15 @@ class RoutedMoE(nnx.Module):
             self.rngs,
             input_ids=input_ids,
         )
-      gate_kernel = jnp.asarray(self.gate.kernel[...], self.dtype)
+        gate_kernel = jnp.asarray(self.gate.kernel[...], self.dtype)
+      elif gate_inputs is not None:
+        if cfg.load_balance_loss_weight > 0.0:
+          raise ValueError("te_moe_block=True with separate gate_inputs requires load_balance_loss_weight=0.")
+        gate_kernel = jnp.asarray(self.gate.kernel[...], gate_dtype)
+        expert_bias = jnp.asarray(self.gate.bias[...], jnp.float32) if self.use_gate_bias else None
+        routing_indices, routing_weights = self._te_fused_router_map(routing_inputs, gate_kernel, expert_bias)
+      else:
+        gate_kernel = jnp.asarray(self.gate.kernel[...], self.dtype)
       wi_kernel = jnp.asarray(self.wi[...], self.dtype)
       wo_kernel = jnp.asarray(self.wo[...], self.dtype)
       if self.per_expert_scale is not None:
