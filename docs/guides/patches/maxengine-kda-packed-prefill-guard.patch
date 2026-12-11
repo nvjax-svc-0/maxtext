@@ -1,0 +1,71 @@
+diff --git a/src/maxtext/inference/maxengine/maxengine.py b/src/maxtext/inference/maxengine/maxengine.py
+index ab04d7a61493af5cda79cfe74555319ba650104d..c47fe50658747ac952ffed6a1b48aa3dfa2d46a0 100644
+--- a/src/maxtext/inference/maxengine/maxengine.py
++++ b/src/maxtext/inference/maxengine/maxengine.py
+@@ -50,2 +50,4 @@ from maxtext.common.gcloud_stub import jetstream, is_decoupled
+ from maxtext.common.common_types import MODEL_MODE_PREFILL, DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_AUTOREGRESSIVE
++from maxtext.common.common_types import DecoderBlockType
++from maxtext.models import kimi_k3
+ 
+@@ -106,2 +108,12 @@ class MaxEngineConfig:
+ 
++def _has_kda_layers(config) -> bool:
++  """Whether the model has Kimi Delta Attention layers (Kimi-K3 layers outside `full_attn_layers`)."""
++  if config.decoder_block != DecoderBlockType.KIMI_LINEAR:
++    return False
++  layers = kimi_k3.build_kimi_layer_spec(
++      config.num_decoder_layers, config.full_attn_layers, config.first_num_dense_layers
++  )
++  return any(is_linear_attn for is_linear_attn, _ in layers)
++
++
+ _BaseEngine = engine_api.Engine if (not is_decoupled() and hasattr(engine_api, "Engine")) else object
+@@ -1048,2 +1060,10 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
+     """
++    if _has_kda_layers(self.config):
++      # KDA layers run without segment ids: each packed prompt would start from the recurrent and
++      # short-convolution state of the prompt before it, silently changing every result after the first.
++      raise NotImplementedError(
++          "prefill_concat cannot pack prompts for decoder_block=kimi_linear: KDA layers ignore segment ids, so "
++          "each prompt would inherit the previous prompt's recurrent state. Prefill one prompt at a time "
++          "(for example, OfflineEngine with enable_batch_prefill=False)."
++      )
+     if existing_prefix:
+diff --git a/tests/unit/kimi_k3_decoder_test.py b/tests/unit/kimi_k3_decoder_test.py
+index 34547634ce8cfd35e4c591cd8760078ea9fa00a7..2752f63537f4444436b6b2333af8ec57b83bef38 100644
+--- a/tests/unit/kimi_k3_decoder_test.py
++++ b/tests/unit/kimi_k3_decoder_test.py
+@@ -50,2 +50,3 @@ from maxtext.common.common_types import (
+ from maxtext.configs import pyconfig
++from maxtext.inference.maxengine import maxengine
+ from maxtext.layers import attention_mla, nnx_decoders
+@@ -272,2 +273,29 @@ class KimiK3DecoderGuardTest(unittest.TestCase):
+ 
++  def test_packed_prefill_is_rejected(self):
++    """KDA ignores segment ids, so MaxEngine must not pack several prompts into one prefill."""
++    engine = maxengine.MaxEngine(_toy_config(), jax.devices())
++    prompt_len = _SEQ_LEN // 4  # two prompts fill max_prefill_predict_length
++    with self.assertRaisesRegex(NotImplementedError, "segment ids"):
++      engine.prefill_concat(
++          params=None,
++          padded_tokens=jnp.arange(1, 2 * prompt_len + 1, dtype=jnp.int32),
++          decoder_positions=jnp.tile(jnp.arange(prompt_len), 2),
++          decoder_segment_ids=jnp.repeat(jnp.array([1, 2]), prompt_len),
++          start_pos=jnp.array([0, prompt_len]),
++          true_lengths=jnp.array([prompt_len, prompt_len]),
++          num_prompts=2,
++      )
++
++  def test_packed_prefill_guard_requires_kda_layers(self):
++    has_kda_layers = maxengine._has_kda_layers  # pylint: disable=protected-access
++
++    def config(decoder_block, full_attn_layers):
++      return types.SimpleNamespace(
++          decoder_block=decoder_block, num_decoder_layers=2, full_attn_layers=full_attn_layers, first_num_dense_layers=1
++      )
++
++    self.assertTrue(has_kda_layers(config(DecoderBlockType.KIMI_LINEAR, [1])))
++    self.assertFalse(has_kda_layers(config(DecoderBlockType.KIMI_LINEAR, [0, 1])))  # MLA only
++    self.assertFalse(has_kda_layers(config(DecoderBlockType.LLAMA2, [])))
++
+ 

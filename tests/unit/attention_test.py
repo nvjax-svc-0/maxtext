@@ -4053,12 +4053,14 @@ class MLATest(attention_test_util.MLATestBase):
   }
 
   @parameterized.named_parameters(
-      {"testcase_name": "RoPE_Yarn_Autoregression", "rope_type": "yarn"},
-      {"testcase_name": "Default_Autoregression", "rope_type": "default"},
+      {"testcase_name": "RoPE_Yarn_Autoregression", "rope_type": "yarn", "mla_naive_kvcache": False},
+      {"testcase_name": "Default_Autoregression", "rope_type": "default", "mla_naive_kvcache": False},
+      {"testcase_name": "RoPE_Yarn_Autoregression_Naive_KVCache", "rope_type": "yarn", "mla_naive_kvcache": True},
+      {"testcase_name": "Default_Autoregression_Naive_KVCache", "rope_type": "default", "mla_naive_kvcache": True},
   )
   @pytest.mark.tpu_only
-  def test_mla_autoregression(self, rope_type):
-    cfg, mla = self.init_mla(self.config_arguments, rope_type)
+  def test_mla_autoregression(self, rope_type, mla_naive_kvcache):
+    cfg, mla = self.init_mla(self.config_arguments | {"mla_naive_kvcache": mla_naive_kvcache}, rope_type)
     prefill_length = cfg.max_prefill_predict_length
     decode_total_length = cfg.max_target_length
     lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
@@ -4105,11 +4107,79 @@ class MLATest(attention_test_util.MLATestBase):
       self.assertTrue(jax.numpy.allclose(mla_full_this_idx, mla_idx, rtol=2e-02, atol=2e-02, equal_nan=False))
 
   @parameterized.named_parameters(
-      {"testcase_name": "prefill_less_than_topk", "prefill_len": 4, "target_len": 12},
-      {"testcase_name": "prefill_greater_than_topk", "prefill_len": 12, "target_len": 16},
+      # The DeepSeek-V3 / Kimi layout: head_dim equals v_head_dim and is narrower than the keys.
+      {"testcase_name": "keys_wider_than_head_dim", "head_dim": 16, "v_head_dim": 16},
+      {"testcase_name": "keys_narrower_than_head_dim", "head_dim": 32, "v_head_dim": 32},
+      {"testcase_name": "values_wider_than_head_dim", "head_dim": 24, "v_head_dim": 32},
+  )
+  def test_naive_kv_cache_matches_compressed_cache(self, head_dim, v_head_dim):
+    """Prefill and decode through the naive MLA KV cache match the compressed cache and a forward pass.
+
+    The naive cache holds the decompressed keys (qk_nope_head_dim + qk_rope_head_dim = 24 wide
+    here) and values (v_head_dim wide), so it must not be sized by head_dim.
+    """
+    config_arguments = self.config_arguments | {"head_dim": head_dim, "v_head_dim": v_head_dim}
+    cfg, mla_naive = self.init_mla(config_arguments | {"mla_naive_kvcache": True}, rope_type="default")
+    _, mla_compressed = self.init_mla(config_arguments | {"mla_naive_kvcache": False}, rope_type="default")
+    nnx.update(mla_compressed, nnx.state(mla_naive, nnx.Param))
+
+    cache = mla_naive.KVCache_0
+    for key_cache in (cache.cached_prefill_key, cache.cached_ar_key):
+      self.assertEqual(key_cache.shape[-1], cfg.qk_nope_head_dim + cfg.qk_rope_head_dim)
+    for value_cache in (cache.cached_prefill_value, cache.cached_ar_value):
+      self.assertEqual(value_cache.shape[-1], v_head_dim)
+
+    prefill_length = cfg.max_prefill_predict_length
+    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
+    forward, _ = mla_naive(
+        lnx,
+        lnx,
+        decoder_segment_ids=decoder_segment_ids,
+        inputs_positions=decoder_positions,
+        deterministic=True,
+        model_mode=MODEL_MODE_TRAIN,
+    )
+
+    steps = [(0, prefill_length, MODEL_MODE_PREFILL)]
+    steps += [(idx, idx + 1, MODEL_MODE_AUTOREGRESSIVE) for idx in range(prefill_length, cfg.max_target_length)]
+    for start, end, model_mode in steps:
+      outputs = []
+      for mla in (mla_naive, mla_compressed):
+        out, _ = mla(
+            lnx[:, start:end],
+            lnx[:, start:end],
+            decoder_segment_ids=decoder_segment_ids[:, start:end] if model_mode == MODEL_MODE_PREFILL else None,
+            inputs_positions=decoder_positions[:, start:end],
+            deterministic=True,
+            model_mode=model_mode,
+        )
+        outputs.append(out)
+      naive_out, compressed_out = outputs
+      np.testing.assert_allclose(
+          naive_out, compressed_out, rtol=1e-5, atol=1e-5, err_msg=f"{model_mode} positions [{start}, {end})"
+      )
+      np.testing.assert_allclose(
+          naive_out, forward[:, start:end], rtol=1e-4, atol=1e-4, err_msg=f"{model_mode} positions [{start}, {end})"
+      )
+
+  @parameterized.named_parameters(
+      {"testcase_name": "prefill_less_than_topk", "prefill_len": 4, "target_len": 12, "mla_naive_kvcache": False},
+      {"testcase_name": "prefill_greater_than_topk", "prefill_len": 12, "target_len": 16, "mla_naive_kvcache": False},
+      {
+          "testcase_name": "prefill_less_than_topk_naive_kvcache",
+          "prefill_len": 4,
+          "target_len": 12,
+          "mla_naive_kvcache": True,
+      },
+      {
+          "testcase_name": "prefill_greater_than_topk_naive_kvcache",
+          "prefill_len": 12,
+          "target_len": 16,
+          "mla_naive_kvcache": True,
+      },
   )
   @pytest.mark.tpu_only
-  def test_indexer_autoregression(self, prefill_len, target_len):
+  def test_indexer_autoregression(self, prefill_len, target_len, mla_naive_kvcache):
     config_arguments = self.config_arguments.copy()
     config_arguments.update(
         {
@@ -4121,6 +4191,7 @@ class MLATest(attention_test_util.MLATestBase):
             "max_target_length": target_len,
             "max_prefill_predict_length": prefill_len,
             "per_device_batch_size": 1,
+            "mla_naive_kvcache": mla_naive_kvcache,
         }
     )
     cfg, mla = self.init_mla(config_arguments, "yarn")

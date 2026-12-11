@@ -21,6 +21,7 @@ padding and a 4-device CPU mesh. Torch-oracle parity lives in `kimi_k3_kda_vs_re
 
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from flax import nnx
 import jax
@@ -225,6 +226,33 @@ class KimiK3KDATest(unittest.TestCase):
         compute_dtype=compute_dtype,
         rngs=nnx.Rngs(params=0),
     )
+
+  def test_layer_forwards_final_state_request_and_mesh_to_cudnn(self):
+    mesh = Mesh(np.array(jax.devices()[:1]), ("tensor",))
+    layer = KimiDeltaAttention(
+        hidden_size=16,
+        num_heads=1,
+        head_dim=64,
+        compute_dtype=jnp.bfloat16,
+        kda_backend="cudnn",
+        rngs=nnx.Rngs(params=0),
+        mesh=mesh,
+    )
+    x = jnp.ones((1, 5, 16), dtype=jnp.bfloat16)
+    final_state = jnp.zeros((1, 1, 64, 64), dtype=jnp.float32)
+
+    def cudnn_core(query, *_args, output_final_state=True, **_kwargs):
+      return query, final_state if output_final_state else None
+
+    with mock.patch("maxtext.layers.kda_cudnn.cudnn_chunk_kimi_delta_rule", side_effect=cudnn_core) as core:
+      _, _, train_state = layer(x, model_mode=MODEL_MODE_TRAIN)
+      self.assertIs(core.call_args.kwargs.get("output_final_state"), False)
+      self.assertIs(core.call_args.kwargs.get("mesh"), mesh)
+      self.assertIsNone(train_state)
+
+      _, _, prefill_state = layer(x, model_mode=MODEL_MODE_PREFILL, output_final_state=True)
+      self.assertIs(core.call_args.kwargs.get("output_final_state"), True)
+      self.assertIs(prefill_state, final_state)
 
   def test_layer_prefill_then_decode_matches_single_pass(self):
     """Chunked prefill (7 tokens, padded chunk) returning conv + recurrent state, then 3 AR steps,

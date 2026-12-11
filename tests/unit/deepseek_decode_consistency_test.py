@@ -76,15 +76,14 @@ _DEEPSEEK = {
     "num_experts": 4,
     "num_experts_per_tok": 2,
     "shared_experts": 1,
-    # The naive MLA kv cache sizes its key cache with the value head dim, so prefill
-    # writes a wider key than the cache holds. Unrelated to decode consistency and it
-    # fails the same way on the Linen path.
-    "mla_naive_kvcache": False,
 }
 
 # MoE and dense DeepSeek layers take different paths to attention, so cover both.
 _DEEPSEEK_MOE = _DEEPSEEK | {"first_num_dense_layers": 1}
 _DEEPSEEK_DENSE = _DEEPSEEK | {"first_num_dense_layers": 3}
+# The cases above use the default naive MLA cache, which holds the decompressed
+# 192-wide keys and 128-wide values; this one caches the compressed latents instead.
+_DEEPSEEK_MOE_COMPRESSED_CACHE = _DEEPSEEK_MOE | {"mla_naive_kvcache": False}
 
 # Qwen3-Next interleaves three linear-attention (GatedDeltaNet) layers with one
 # full-attention layer, and scanned it runs those as a stacked scan nested inside
@@ -218,6 +217,7 @@ class DecodeConsistencyTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("deepseek_moe", _DEEPSEEK_MOE),
       ("deepseek_dense", _DEEPSEEK_DENSE),
+      ("deepseek_moe_compressed_cache", _DEEPSEEK_MOE_COMPRESSED_CACHE),
       ("qwen3_next_unscanned", _QWEN3_NEXT),
       ("qwen3_next_scanned", _QWEN3_NEXT_SCANNED),
       ("qwen3_next_scanned_remainder", _QWEN3_NEXT_SCANNED_REMAINDER),

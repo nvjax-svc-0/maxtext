@@ -40,7 +40,13 @@ import yaml
 from flax import nnx
 
 from maxtext.checkpoint_conversion.utils import param_mapping
-from maxtext.common.common_types import AttentionType, DecoderBlockType, MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
+from maxtext.common.common_types import (
+    AttentionType,
+    DecoderBlockType,
+    MODEL_MODE_AUTOREGRESSIVE,
+    MODEL_MODE_PREFILL,
+    MODEL_MODE_TRAIN,
+)
 from maxtext.configs import pyconfig
 from maxtext.layers import attention_mla, nnx_decoders
 from maxtext.models import kimi_k3
@@ -368,6 +374,21 @@ class KimiK3DecoderTest(unittest.TestCase):
           jnp.zeros((1, 1), jnp.int32),
           deterministic=True,
           model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      )
+
+  def test_chunked_prefill_is_rejected_for_kda(self):
+    """KDA state is not carried over from a previous prefill chunk yet, so chunked prefill must raise."""
+    layer = self.model.decoder.layers_1
+    self.assertTrue(layer.is_linear_attn)
+    chunk = _SEQ_LEN // 2
+    with self.assertRaisesRegex(NotImplementedError, "chunked prefill"):
+      layer(
+          jnp.zeros((1, chunk, _EMB_DIM), jnp.float32),
+          jnp.ones((1, chunk), jnp.int32),
+          jnp.arange(chunk, 2 * chunk)[None, :],
+          deterministic=True,
+          model_mode=MODEL_MODE_PREFILL,
+          previous_chunk=jnp.ones((1, chunk), jnp.int32),
       )
 
   def test_param_tree_matches_param_mapping_contract(self):

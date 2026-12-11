@@ -929,6 +929,10 @@ class Attention(nnx.Module):
     else:
       return self.rotary_embedding(inputs, inputs_positions)
 
+  def _kv_cache_head_dims(self) -> tuple[int, int]:
+    """Returns the per-head widths of the keys and values that `KVCache_0` stores."""
+    return self.head_dim, self.head_dim
+
   def init_kv_caches(self, inputs_kv_shape: Tuple):
     """Initializes KVCache.
 
@@ -940,6 +944,7 @@ class Attention(nnx.Module):
 
     """
     batch_size, _, _ = inputs_kv_shape
+    key_head_size, value_head_size = self._kv_cache_head_dims()
     # During initialization, seq_len of inputs_kv is max_target_length,
     # which is not always correct for some functions in KVCache.
     # However, KVCache internal cache shapes are based on max_prefill_length
@@ -956,8 +961,8 @@ class Attention(nnx.Module):
         value_seq_len=placeholder_seq_len,
         key_heads=self.num_kv_heads,
         value_heads=self.num_kv_heads,
-        key_head_size=self.head_dim,
-        value_head_size=self.head_dim,
+        key_head_size=key_head_size,
+        value_head_size=value_head_size,
         dtype=self.dtype,
         kv_quant=self.kv_quant,
         prefill_cache_axis_order=self.prefill_cache_axis_order,
